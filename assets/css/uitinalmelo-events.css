@@ -1,0 +1,59 @@
+/* assets/css/uitinalmelo-events.css */
+
+.uitinalmelo-events {
+    display: grid;
+    gap: 1rem;
+}
+
+.uitinalmelo-events__filters {
+    display: flex;
+    gap: 1rem;
+}
+
+.uitinalmelo-events__list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 1rem;
+}
+
+.uitinalmelo-card {
+    background: #fff;
+    border-radius: 8px;
+    padding: 1rem;
+    box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+    text-align: center; /* Centreren van alle inhoud */
+}
+
+.uitinalmelo-card a {
+    text-decoration: none;
+    color: inherit;
+    display: block;
+}
+
+.uitinalmelo-card img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 4px;
+    margin-bottom: 1rem; /* Ruimte onder de afbeelding */
+}
+
+.uitinalmelo-card h3 {
+    font-size: 1.2rem;
+    margin: 0.5rem 0;
+    font-weight: bold; /* Vetgedrukt */
+    color: #000000; /* Zwart */
+}
+
+.uitinalmelo-card p {
+    margin: 0.25rem 0;
+    font-size: 0.9rem;
+    font-weight: bold; /* Vetgedrukt */
+    color: #000000; /* Zwart */
+}
+
+.uitinalmelo-card .meer {
+    color: #00aaff;
+    font-weight: bold; /* Vetgedrukt */
+    display: block;
+    margin-top: 0.5rem;
+}

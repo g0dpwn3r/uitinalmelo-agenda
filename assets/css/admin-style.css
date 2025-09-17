@@ -1,0 +1,18 @@
+/* admin-style.css */
+/* Stijl voor de metabox in de admin */
+#uitinalmelo_event_details label {
+    font-weight: bold;
+    display: block;
+    margin-bottom: 5px;
+}
+#uitinalmelo_event_details input[type="date"],
+#uitinalmelo_event_details input[type="time"],
+#uitinalmelo_event_details input[type="text"],
+#uitinalmelo_event_details input[type="url"] {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px;
+    margin-bottom: 15px;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+}
