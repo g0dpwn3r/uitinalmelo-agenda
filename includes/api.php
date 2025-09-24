@@ -22,6 +22,11 @@ class UitInAlmelo_Events_API {
                     'type'        => 'integer',
                     'default'     => 500,
                 ],
+                'offset' => [
+                    'description' => 'Aantal evenementen om over te slaan',
+                    'type'        => 'integer',
+                    'default'     => 0,
+                ],
                 'date_from' => [
                     'description' => 'Startdatum voor filteren',
                     'type' => 'string',
@@ -44,98 +49,93 @@ class UitInAlmelo_Events_API {
         ]);
     }
 
-    public function get_events($request) {
-        $limit = intval($request->get_param('limit'));
-        if ($limit < 1) $limit = 50;
-        if ($limit > 500) $limit = 500;
-
-        $today = current_time('Y-m-d');
-        $date_from = sanitize_text_field($request->get_param('date_from'));
-        $date_to = sanitize_text_field($request->get_param('date_to'));
+        public function get_events(WP_REST_Request $request) {
+        $params = $request->get_params();
 
         $args = [
             'post_type'      => UitInAlmelo_Events_Plugin::CPT,
-            'posts_per_page' => $limit,
-            'post_status'    => 'publish',
-            'meta_key'       => 'event_start_date',
+            'posts_per_page' => $params['limit'],
+            'offset'         => $params['offset'],
             'orderby'        => 'meta_value',
             'order'          => 'ASC',
+            'meta_key'       => 'event_start_date',
+            'meta_type'      => 'DATE',
             'meta_query'     => [
                 'relation' => 'AND',
                 [
-                    'key'     => 'event_start_date',
-                    'value'   => $today,
+                    'key'     => 'event_end_date',
+                    'value'   => date('Y-m-d'),
                     'compare' => '>=',
                     'type'    => 'DATE'
                 ]
             ],
-            'tax_query' => [],
+            's'              => isset($params['s']) ? sanitize_text_field($params['s']) : ''
         ];
 
-        if (!empty($date_from) && !empty($date_to)) {
-             unset($args['meta_query'][0]);
-            
+        // Filter op start- en einddatum als parameters zijn meegegeven
+        if (!empty($params['date_from'])) {
+            $date_from = sanitize_text_field($params['date_from']);
             $args['meta_query'][] = [
                 'key'     => 'event_start_date',
-                'value'   => [$date_from, $date_to],
-                'compare' => 'BETWEEN',
+                'value'   => $date_from,
+                'compare' => '>=',
                 'type'    => 'DATE'
             ];
         }
 
-        if (!empty($request->get_param('s'))) {
-            $args['s'] = sanitize_text_field($request->get_param('s'));
+        if (!empty($params['date_to'])) {
+            $date_to = sanitize_text_field($params['date_to']);
+            $args['meta_query'][] = [
+                'key'     => 'event_end_date',
+                'value'   => $date_to,
+                'compare' => '<=',
+                'type'    => 'DATE'
+            ];
         }
-        if (!empty($request->get_param('category'))) {
-            $args['tax_query'][] = [
-                'taxonomy' => UitInAlmelo_Events_Plugin::TAXONOMY,
-                'field'    => 'slug',
-                'terms'    => sanitize_text_field($request->get_param('category')),
+
+        // Filter op categorie als parameter is meegegeven
+        if (!empty($params['category'])) {
+            $args['tax_query'] = [
+                [
+                    'taxonomy' => UitInAlmelo_Events_Plugin::TAXONOMY,
+                    'field'    => 'slug',
+                    'terms'    => sanitize_text_field($params['category']),
+                ]
             ];
         }
 
         $posts = get_posts($args);
-        error_log('[API Debug] Retrieved ' . count($posts) . ' posts from query.');
-
         $events = [];
         foreach ($posts as $post) {
-            try {
-                $start_date = get_post_meta($post->ID, 'event_start_date', true);
-                $end_date = get_post_meta($post->ID, 'event_end_date', true);
-                $date_display = $start_date;
-                if ($end_date && $end_date !== $start_date) {
-                    $date_display .= ' - ' . $end_date;
-                }
-
-                $title = $post->post_title;
-                $location = get_post_meta($post->ID, 'event_location', true);
-
-                if (empty($title) || empty($location)) {
-                    error_log('[API Debug] Skipping event ' . $post->ID . ' due to missing title or location.');
-                    continue;
-                }
-
-                $categories = wp_get_post_terms($post->ID, UitInAlmelo_Events_Plugin::TAXONOMY, ['fields' => 'names']);
-                $category_name = !empty($categories) ? $categories[0] : '';
-                
-                $events[] = [
-                    'title' => $title,
-                    'date' => $date_display,
-                    'time' => get_post_meta($post->ID, 'event_time', true),
-                    'location' => $location,
-                    'category' => $category_name,
-                    'link' => get_post_meta($post->ID, 'event_link', true),
-                    'excerpt' => wp_strip_all_tags($post->post_content),
-                    'permalink' => get_permalink($post->ID),
-                    'image' => get_the_post_thumbnail_url($post->ID, 'medium') ?: plugin_dir_url(__FILE__) . '../assets/img/default.jpg'
-                ];
-            } catch (Exception $e) {
-                error_log('[API Error] Could not process event ID ' . $post->ID . ': ' . $e->getMessage());
-                continue;
+            $start_date = get_post_meta($post->ID, 'event_start_date', true);
+            $end_date = get_post_meta($post->ID, 'event_end_date', true);
+            $date_display = date('d-m-Y', strtotime($start_date));
+            if ($end_date && $end_date !== $start_date) {
+                $date_display .= ' t/m ' . date('d-m-Y', strtotime($end_date));
             }
-        }
-        return new WP_REST_Response(['events' => $events], 200);
-    }
-}
 
-new UitInAlmelo_Events_API();
+            $terms = get_the_terms($post->ID, UitInAlmelo_Events_Plugin::TAXONOMY);
+            $category = $terms && !is_wp_error($terms) ? $terms[0]->name : '';
+
+            $events[] = [
+                'title'       => $post->post_title,
+                'date'        => $date_display,
+                'time'        => get_post_meta($post->ID, 'event_time', true),
+                'location'    => get_post_meta($post->ID, 'event_location', true),
+                'category'    => $category,
+                'link'        => get_post_meta($post->ID, 'event_link', true),
+                'excerpt'     => $post->post_content,
+                'permalink'   => get_permalink($post->ID),
+                'image'       => get_the_post_thumbnail_url($post->ID, 'full')
+            ];
+        }
+
+        $response = new WP_REST_Response([
+            'status' => 'success',
+            'events' => $events
+        ], 200);
+
+        return $response;
+    }
+
+}

@@ -1,10 +1,19 @@
 jQuery(document).ready(function($) {
     const { endpoint, nonce, limit } = UitinalmeloConfig;
     let debounceTimeout;
+    let currentOffset = 0;
+    let isLoading = false;
 
-    function fetchEvents() {
+    function fetchEvents(append = false) {
+        if (isLoading) return;
+        isLoading = true;
+
         $('.uitinalmelo-events__loading').show();
-        $('.uitinalmelo-events__list').empty();
+        if (!append) {
+            $('.uitinalmelo-events__list').empty();
+            currentOffset = 0;
+            $('.uitinalmelo-events__load-more-btn').hide();
+        }
 
         const dateFrom = $('#uitinalmelo-date-from').val();
         const dateTo = $('#uitinalmelo-date-to').val();
@@ -13,6 +22,7 @@ jQuery(document).ready(function($) {
 
         const data = {
             limit: UitinalmeloConfig.limit,
+            offset: currentOffset,
             date_from: dateFrom,
             date_to: dateTo,
             s: searchTerm,
@@ -33,7 +43,7 @@ jQuery(document).ready(function($) {
                             <a href="${event.permalink}" class="uitinalmelo-card">
                                 ${event.image ? `<div class="card-image-container"><img src="${event.image}" alt="${event.title}"></div>` : ''}
                                 <div class="card-content">
-                                    <h2 class="card-title">${event.title}</h2>
+                                    <h3 class="card-title">${event.title}</h3>
                                     <div class="card-details">
                                         <div class="card-meta-item">
                                             <span class="meta-icon">📅</span>
@@ -48,14 +58,25 @@ jQuery(document).ready(function($) {
                             </a>
                         `);
                     });
+                    currentOffset += response.events.length;
+                    if (response.events.length == UitinalmeloConfig.limit) {
+                        $('.uitinalmelo-events__load-more-btn').show().text('Toon meer');
+                    } else {
+                        $('.uitinalmelo-events__load-more-btn').hide().text('Geen meer evenementen');
+                    }
                 } else {
-                    $('.uitinalmelo-events__list').append('<p>Geen evenementen gevonden.</p>');
+                    if (!append) {
+                        $('.uitinalmelo-events__list').append('<p>Geen evenementen gevonden.</p>');
+                    }
+                    $('.uitinalmelo-events__load-more-btn').hide();
                 }
                 $('.uitinalmelo-events__loading').hide();
+                isLoading = false;
             },
             error: function(xhr, status, error) {
                 $('.uitinalmelo-events__list').append('<p>Fout bij het laden van evenementen.</p>');
                 $('.uitinalmelo-events__loading').hide();
+                isLoading = false;
                 console.log('[JS Error] Fetch failed:', error);
             }
         });
@@ -70,6 +91,10 @@ jQuery(document).ready(function($) {
         debounceTimeout = setTimeout(() => {
             fetchEvents();
         }, 300);
+    });
+
+    $('.uitinalmelo-events__load-more-btn').on('click', function() {
+        fetchEvents(true);
     });
 
     fetchEvents();

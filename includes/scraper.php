@@ -1,5 +1,5 @@
 <?php
-// includes/scraper.php
+// includes/scraper-fixed.php
 
 if (!defined('ABSPATH')) {
     exit;
@@ -8,207 +8,392 @@ if (!defined('ABSPATH')) {
 class UitInAlmelo_Events_Scraper {
     private static $date_cache = [];
 
+    /**
+     * Start het scrape-proces. Haalt evenementen op van meerdere overzichtspagina's en verwerkt ze.
+     *
+     * @return int Het aantal succesvol gescrapte en opgeslagen evenementen.
+     */
+    public function scrape_events() {
+        error_log('[Scraper] Starten met scrapen van uitinalmelo.nl...');
+        $base_url = 'https://www.uitinalmelo.nl';
+        $scraped_count = 0;
+        $page = 1;
+
+        // Loop door de paginering
+        while (true) {
+            $list_page_url = $base_url . '/uitagenda/all/' . ($page > 1 ? '?p=' . $page : '');
+            error_log('[Scraper Debug] Ophalen van overzichtspagina: ' . $list_page_url);
+            $content = self::fetch_url($list_page_url);
+
+            if (!$content) {
+                error_log('[Scraper] Geen content ontvangen, stoppen met scrapen.');
+                break;
+            }
+
+            $dom = new DOMDocument();
+            libxml_use_internal_errors(true);
+            $dom->loadHTML('<?xml encoding="utf-8"?>' . $content);
+            libxml_clear_errors();
+            $xpath = new DOMXPath($dom);
+
+            // Zoek naar evenementen op de overzichtspagina
+            $event_nodes = $xpath->query('//article[contains(@class, "calendarbox")]');
+
+            // Als er geen evenementen op deze pagina zijn, is het einde van de paginering bereikt
+            if ($event_nodes->length === 0) {
+                error_log('[Scraper Debug] Geen evenementen gevonden op pagina ' . $page . ', stoppen.');
+                break;
+            }
+
+            foreach ($event_nodes as $node) {
+                $link_node = $xpath->query('.//a[contains(@class, "box")]/@href', $node);
+                $type_node = $xpath->query('.//em[contains(@class, "typelabel")]', $node);
+                $date_node = $xpath->query('.//li[contains(@class, "date")]/time/@datetime', $node);
+                $time_node = $xpath->query('.//li[contains(@class, "starttime")]', $node);
+
+                if ($link_node->length > 0) {
+                    $url = $base_url . $link_node->item(0)->nodeValue;
+                    $type = $type_node->length > 0 ? trim($type_node->item(0)->nodeValue) : '';
+                    $overview_date = $date_node->length > 0 ? $date_node->item(0)->nodeValue : '';
+                    $overview_time = $time_node->length > 0 ? trim(strip_tags($time_node->item(0)->nodeValue)) : '';
+
+                    error_log('[Scraper] Scrapen van detailpagina: ' . $url);
+                    $event_data = $this->scrape_single_event($url, $type, $overview_date, $overview_time);
+
+                    if ($event_data && $this->store_event_data($event_data)) {
+                        $scraped_count++;
+                    }
+                }
+            }
+            $page++;
+        }
+
+        $this->delete_old_events();
+        error_log('[Scraper] Klaar met scrapen. ' . $scraped_count . ' evenementen verwerkt.');
+
+        return $scraped_count;
+    }
+
+    /**
+     * Scrape een enkele evenementenpagina en haal alle details op.
+      *
+      * @param string $url De URL van de detailpagina.
+      * @param string $event_type De categorie van het evenement (geëxtraheerd van de overzichtspagina).
+      * @param string $overview_date De datum van de overzichtspagina.
+      * @param string $overview_time De tijd van de overzichtspagina.
+      * @return array|null De evenementgegevens of null als het scrapen mislukt.
+      */
+     private function scrape_single_event($url, $event_type = '', $overview_date = '', $overview_time = '') {
+        $html = self::fetch_url($url);
+        if (!$html) {
+            return null;
+        }
+
+        $dom = new DOMDocument();
+        libxml_use_internal_errors(true);
+        $dom->loadHTML('<?xml encoding="utf-8"?>' . $html);
+        libxml_clear_errors();
+        $xpath = new DOMXPath($dom);
+
+        // Titel
+        $title_node = $xpath->query('//h1[contains(@class, "t1")]');
+        $title = $title_node->length > 0 ? trim($title_node->item(0)->nodeValue) : '';
+
+        // Beschrijving (Lead + Markdown)
+        $lead_node = $xpath->query('//div[contains(@class, "lead")]');
+        $markdown_node = $xpath->query('//div[contains(@class, "markdown")]');
+        $description = '';
+        if ($lead_node->length > 0) {
+            $description .= trim(strip_tags($lead_node->item(0)->nodeValue));
+        }
+        if ($markdown_node->length > 0) {
+            $description .= ' ' . trim(strip_tags($markdown_node->item(0)->nodeValue, '<h1><h2><h3><h4><h5><h6><p><a><ul><ol><li><strong><em><br>'));
+        }
+
+        // Datum en Tijd
+        $date_range_node = $xpath->query('//div[contains(@class, "prices")]/h3[text()="Wanneer"]/following-sibling::div/strong');
+        $date_range_string = $date_range_node->length > 0 ? trim($date_range_node->item(0)->nodeValue) : '';
+        $start_date = '';
+        $end_date = '';
+
+        // Als geen datum in detail, gebruik van overzicht
+        if (empty($date_range_string) && !empty($overview_date)) {
+            $start_date = date('Y-m-d', strtotime($overview_date));
+            $end_date = $start_date;
+            error_log('[Scraper Debug] Datum uit overzicht gebruikt: ' . $overview_date . ' -> ' . $start_date);
+        } else {
+            if (isset(self::$date_cache[$date_range_string])) {
+                $start_date = self::$date_cache[$date_range_string]['start_date'];
+                $end_date = self::$date_cache[$date_range_string]['end_date'];
+                error_log('[Scraper Debug] Datum uit cache gehaald voor: ' . $date_range_string);
+            } else {
+                $start_date = self::parse_event_date($date_range_string);
+                $end_date = $start_date; // Standaard gelijk aan startdatum
+                if (preg_match('/(tot en met|-|t\/m)/i', $date_range_string)) {
+                    $parts = preg_split('/(tot en met|-|t\/m)/i', $date_range_string);
+                    if (count($parts) == 2) {
+                        $end_date_parsed = self::parse_event_date(trim($parts[1]));
+                        if ($end_date_parsed) {
+                            $end_date = $end_date_parsed;
+                        }
+                    }
+                }
+                self::$date_cache[$date_range_string] = [
+                    'start_date' => $start_date,
+                    'end_date'   => $end_date
+                ];
+                error_log('[Scraper Debug] Datum geparsed en in cache opgeslagen voor: ' . $date_range_string);
+            }
+        }
+
+        // Tijd
+        $times = [];
+        $time_nodes = $xpath->query('//div[contains(@class, "prices")]/h3[text()="Wanneer"]/following-sibling::div/ul/li');
+        foreach ($time_nodes as $node) {
+            $times[] = trim(strip_tags($node->nodeValue));
+        }
+        $time_string = implode('; ', $times);
+
+        // Als geen tijd in detail, gebruik van overzicht
+        if (empty($time_string) && !empty($overview_time)) {
+            $time_string = $overview_time;
+            error_log('[Scraper Debug] Tijd uit overzicht gebruikt: ' . $overview_time);
+        }
+
+        // Locatie en Adres
+        $location_node = $xpath->query('//div[contains(@class, "contactbox")]//div[contains(@class, "adddress")]');
+        $location = '';
+        if ($location_node->length > 0) {
+            $location = self::extract_location($dom->saveHTML($location_node->item(0)));
+        }
+
+        // Afbeelding
+        $image = '';
+        $picture_nodes = $xpath->query('//picture/source[@data-srcset or @srcset]');
+        if ($picture_nodes->length > 0) {
+            foreach ($picture_nodes as $node) {
+                $srcset = $node->getAttribute('data-srcset') ?: $node->getAttribute('srcset');
+                if (strpos($srcset, 'C1000X') !== false || strpos($srcset, 'C800X800') !== false) {
+                    $image = strtok($srcset, ' ');
+                    break;
+                }
+            }
+        }
+
+        // Fallback to <img> tag if no picture source found
+        if (empty($image)) {
+            $img_nodes = $xpath->query('//img[@data-src or @src]');
+            if ($img_nodes->length > 0) {
+                $img_src = $img_nodes->item(0)->getAttribute('data-src') ?: $img_nodes->item(0)->getAttribute('src');
+                if ($img_src) {
+                    $image = $img_src;
+                }
+            }
+        }
+        
+        // Link van de website
+        $link_node = $xpath->query('//ul[contains(@class, "quickcontact")]//a[contains(text(), "Bezoek de website")]/@href');
+        $external_link = $link_node->length > 0 ? $link_node->item(0)->nodeValue : $url;
+        
+        // Prijs
+        $price_node = $xpath->query('//div[contains(@class, "prices")]/h3[text()="Prijzen"]/following-sibling::dl/dd');
+        $price = $price_node->length > 0 ? trim($price_node->item(0)->nodeValue) : 'Onbekend';
+
+        //Categorie is al meegegeven vanuit de overzichtspagina
+        // Indien leeg, proberen te extraheren van de detailpagina
+        if (empty($event_type)) {
+            $type_node = $xpath->query('//div[contains(@class, "typelabel")]/em');
+            if ($type_node->length > 0) {
+                $event_type = trim($type_node->item(0)->nodeValue);
+            }
+        }
+        $event_data = [
+            'title'      => html_entity_decode($title),
+            'link'       => esc_url_raw($external_link),
+            'start_date' => $start_date,
+            'end_date'   => $end_date,
+            'time'       => $time_string,
+            'location'   => html_entity_decode($location),
+            'type'       => html_entity_decode($event_type),
+            'excerpt'    => wp_trim_words($description, 55, '...'),
+            'content'    => $description,
+            'image'      => $image,
+            'category'   => html_entity_decode($event_type),
+            'price'      => html_entity_decode($price),
+        ];
+        
+        error_log('[Scraper Debug] Evenement gegevens verwerkt: ' . print_r($event_data, true));
+
+        return $event_data;
+    }
+
+    /**
+     * Haalt de HTML-inhoud op van een opgegeven URL met een geavanceerde User-Agent.
+     *
+     * @param string $url De URL om op te halen.
+     * @return string|false De HTML-inhoud of false bij een fout.
+     */
     private static function fetch_url($url) {
         $res = wp_remote_get($url, [
             'timeout' => 60,
             'headers' => [
-                'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-                'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+                'User-Agent'      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+                'Accept'          => 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
                 'Accept-Language' => 'nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7',
                 'Accept-Encoding' => 'gzip, deflate, br',
-                'Referer' => 'https://www.uitinalmelo.nl/',
-                'Cookie' => 'session_id=scraping_session_'.uniqid().'; consent=true; accept_cookies=1',
+                'Referer'         => 'https://www.uitinalmelo.nl/',
+                'Cookie'          => 'session_id=scraping_session_'.uniqid().'; consent=true; accept_cookies=1',
             ],
         ]);
 
         if (is_wp_error($res)) {
             error_log('[UitInAlmelo Scraper] Fout bij ophalen URL: ' . $url . ' - ' . $res->get_error_message());
-            return '';
+            return false;
         }
 
-        $status_code = wp_remote_retrieve_response_code($res);
-        $headers = wp_remote_retrieve_headers($res);
         $body = wp_remote_retrieve_body($res);
-        error_log('[Scraper Debug] HTTP-status voor ' . $url . ': ' . $status_code . ' | Content-Lengte: ' . strlen($body) . ' | Headers: ' . print_r($headers, true));
-
-        if ($status_code !== 200) {
-            error_log('[UitInAlmelo Scraper] HTTP-fout bij ophalen URL: ' . $url . ' - Status: ' . $status_code);
-            return '';
+        $http_code = wp_remote_retrieve_response_code($res);
+        error_log('[Scraper Debug] HTTP-status voor ' . $url . ': ' . $http_code);
+        
+        if ($http_code !== 200 || empty($body)) {
+            error_log('[Scraper Debug] Lege of ongeldige response van ' . $url);
+            return false;
         }
-
-        $snippet = substr($body, 0, 5000);
-        error_log('[Scraper Debug] HTML snippet pagina (5000 tekens): ' . $snippet);
-        if (strpos($body, '<body') === false || strlen($body) < 5000) {
-            error_log('[Scraper Warning] Mogelijk incomplete HTML: Geen <body> gevonden of te kort (' . strlen($body) . ' tekens). Mogelijk JS-afhankelijk of bot-blokkade.');
-            file_put_contents(WP_CONTENT_DIR . '/debug_full_html_' . time() . '.html', $body);
-        }
-        if (strpos($body, 'struct triplelist') !== false || strpos($body, 'contentbox calendarbox') !== false) {
-            error_log('[Scraper Debug] Event-content gedetecteerd in HTML.');
-        } else {
-            error_log('[Scraper Warning] Geen event-content (bijv. triplelist of calendarbox) gevonden. Mogelijk JS-geladen.');
-        }
-        if (preg_match('#<script[^>]*>\s*(fetch|xhr|XMLHttpRequest|innerHTML|appendChild)\s*#i', $body)) {
-            error_log('[Scraper Warning] Mogelijke JS-rendering gedetecteerd (fetch/xhr/innerHTML/appendChild aanwezig). Overweeg een headless browser.');
-        }
+        
         return $body;
     }
 
-    public static function scrape_events($limit = 50) {
-        require_once(ABSPATH . 'wp-admin/includes/post.php');
-        require_once(ABSPATH . 'wp-admin/includes/image.php');
-        require_once(ABSPATH . 'wp-admin/includes/file.php');
-        require_once(ABSPATH . 'wp-admin/includes/media.php');
-
-        $all_links = [];
-        $page_num = 1;
-
-        while (true) {
-            $overview_url = 'https://www.uitinalmelo.nl/uitagenda/all/';
-            if ($page_num > 1) {
-                $overview_url .= '?p=' . ($page_num - 1);
-            }
-
-            $html = self::fetch_url($overview_url);
-            if (!$html) {
-                error_log('[Scraper] Geen HTML opgehaald van overzichtspagina ' . $page_num . '. Scraper stopt.');
-                break;
-            }
-
-            $doc = new DOMDocument();
-            libxml_use_internal_errors(true);
-            $doc->loadHTML('<?xml encoding="UTF-8">' . $html);
-            $xpath = new DOMXPath($doc);
-
-            $ul_nodes = $xpath->query('//ul[contains(@class, "struct triplelist")]');
-            if ($ul_nodes->length === 0) {
-                error_log('[Scraper] Geen <ul class="struct triplelist"> gevonden op pagina ' . $page_num . '. Slaat HTML op voor debug.');
-                file_put_contents(WP_CONTENT_DIR . '/debug_page_' . $page_num . '_' . time() . '.html', $html);
-                break;
-            }
-
-            $links_on_page = [];
-            $ul_content = $doc->saveHTML($ul_nodes->item(0));
-            error_log('[Scraper Debug] Volledige inhoud van <ul class="struct triplelist">: ' . substr($ul_content, 0, 1000));
-
-            $li_nodes = $xpath->query('//ul[contains(@class, "struct triplelist")]/li');
-            error_log('[Scraper Debug] Aantal <li> items in triplelist (DOM): ' . $li_nodes->length);
-
-            foreach ($li_nodes as $index => $li_node) {
-                $li_html = $doc->saveHTML($li_node);
-                error_log('[Scraper Debug] LI item ' . ($index + 1) . ': ' . substr($li_html, 0, 200));
-
-                $a_nodes = $xpath->query('.//a[starts-with(@href, "/agenda-item/")]', $li_node);
-                $url = ($a_nodes->length > 0) ? 'https://www.uitinalmelo.nl' . $a_nodes->item(0)->getAttribute('href') : '';
-                if (empty($url)) {
-                    error_log('[Scraper Debug] Geen URL gevonden in LI item ' . ($index + 1));
-                }
-
-                $em_nodes = $xpath->query('.//em[contains(@class, "typelabel")]', $li_node);
-                $category = ($em_nodes->length > 0) ? trim(strip_tags($em_nodes->item(0)->nodeValue)) : '';
-                if (empty($category)) {
-                    error_log('[Scraper Debug] Geen categorie gevonden in LI item ' . ($index + 1));
-                }
-
-                if (!empty($url) && !empty($category)) {
-                    $links_on_page[$url] = $category;
-                }
-            }
-
-            if (empty($links_on_page)) {
-                error_log('[Scraper] Geen geldige links/categorieën gevonden op pagina ' . $page_num . ', ondanks ' . $li_nodes->length . ' <li> items.');
-                break;
-            }
-
-            $all_links = array_merge($all_links, $links_on_page);
-            error_log('[Scraper] ' . count($links_on_page) . ' links gevonden op pagina ' . $page_num);
-
-            if (count($all_links) >= $limit) {
-                error_log('[Scraper] Limiet van ' . $limit . ' unieke evenementen bereikt. Stopt met pagineren.');
-                break;
-            }
-
-            $next_nodes = $xpath->query('//div[contains(@class, "pagination")]//span[contains(@class, "next")]/a');
-            if ($next_nodes->length === 0) {
-                error_log('[Scraper] Geen volgende pagina gevonden. Stopt met pagineren.');
-                break;
-            }
-
-            sleep(2);
-            $page_num++;
-        }
-
-        error_log('[Scraper] Totaal ' . count($all_links) . ' unieke evenement-links gevonden.');
-
-        if (empty($all_links)) {
-            return 0;
-        }
-
-        $today = current_time('Y-m-d');
-        $processed_count = 0;
-
-        foreach ($all_links as $url => $category) {
-            if ($processed_count >= $limit) {
-                break;
-            }
-
-            $event = self::scrape_event_detail($url);
-
-            if (empty($event) || empty($event['title']) || empty($event['date'])) {
-                error_log('[Scraper] Fout: Event overgeslagen van URL ' . $url . ' vanwege ontbrekende titel of datum.');
-                continue;
-            }
-
-            $event_date = self::parse_event_date($event['date']);
-
-            if ($event_date === false) {
-                error_log('[Scraper] Fout: Event overgeslagen "' . $event['title'] . '" vanwege onleesbare datum: ' . $event['date']);
-                continue;
-            }
-
-            if ($event_date < $today) {
-                continue;
-            }
-
-            $existing_event_id = post_exists($event['title']);
-            $post_data = [
-                'post_title'   => $event['title'],
-                'post_content' => $event['content'],
+    /**
+     * Slaat de evenementgegevens op in de database.
+     *
+     * @param array $event_data De evenementgegevens.
+     * @return bool True als het succesvol is opgeslagen, anders false.
+     */
+    private function store_event_data($event_data) {
+        // Controleer of het evenement al bestaat op basis van de link
+        $existing_posts = get_posts([
+            'post_type'  => UitInAlmelo_Events_Plugin::CPT,
+            'meta_key'   => 'event_link',
+            'meta_value' => $event_data['link'],
+            'fields'     => 'ids',
+        ]);
+        
+        $post_id = 0;
+        if (!empty($existing_posts)) {
+            $post_id = $existing_posts[0];
+            error_log('[Scraper] Evenement "' . $event_data['title'] . '" bestaat al, bijwerken van post ID: ' . $post_id);
+            wp_update_post([
+                'ID'           => $post_id,
+                'post_title'   => $event_data['title'],
+                'post_content' => $event_data['content'],
+                'post_excerpt' => $event_data['excerpt'],
+            ]);
+        } else {
+            error_log('[Scraper] Nieuw evenement gevonden, aanmaken van post voor: ' . $event_data['title']);
+            $post_id = wp_insert_post([
+                'post_title'   => $event_data['title'],
+                'post_content' => $event_data['content'],
                 'post_status'  => 'publish',
-                'post_type'    => 'uitinalmelo_event',
-            ];
+                'post_type'    => UitInAlmelo_Events_Plugin::CPT,
+                'post_excerpt' => $event_data['excerpt'],
+            ]);
+        }
 
-            $post_id = $existing_event_id ? $existing_event_id : 0;
-            if ($post_id) {
-                $post_data['ID'] = $post_id;
-                wp_update_post($post_data);
-                error_log('[Scraper] Evenement geüpdatet: ' . $event['title']);
-            } else {
-                $post_id = wp_insert_post($post_data);
-                if (!is_wp_error($post_id)) {
-                    error_log('[Scraper] Nieuw evenement aangemaakt: ' . $event['title']);
+        if (is_wp_error($post_id) || $post_id === 0) {
+            error_log('[Scraper] Fout bij het opslaan van het evenement: ' . $event_data['title']);
+            return false;
+        }
+
+        // Metavelden opslaan
+        update_post_meta($post_id, 'event_link', $event_data['link']);
+        update_post_meta($post_id, 'event_start_date', $event_data['start_date']);
+        update_post_meta($post_id, 'event_end_date', $event_data['end_date']);
+        update_post_meta($post_id, 'event_time', $event_data['time']);
+        update_post_meta($post_id, 'event_location', $event_data['location']);
+        update_post_meta($post_id, 'event_type', $event_data['type']);
+        update_post_meta($post_id, 'event_price', $event_data['price']);
+
+        // Afbeelding verwerken
+        if (!empty($event_data['image'])) {
+            $old_thumbnail = get_post_thumbnail_id($post_id);
+            $image_id = $this->handle_image($event_data['image'], $event_data['title'], $post_id);
+            if ($image_id) {
+                set_post_thumbnail($post_id, $image_id);
+                // Verwijder oude afbeelding als er een nieuwe is
+                if ($old_thumbnail && $old_thumbnail != $image_id) {
+                    wp_delete_attachment($old_thumbnail, true);
                 }
-            }
-
-            if (!is_wp_error($post_id) && $post_id > 0) {
-                update_post_meta($post_id, 'event_start_date', $event_date);
-                update_post_meta($post_id, 'event_end_date', $event_date);
-                update_post_meta($post_id, 'event_time', $event['time']);
-                update_post_meta($post_id, 'event_location', $event['location']);
-                update_post_meta($post_id, 'event_link', $event['link']);
-
-                self::set_event_category($post_id, $category);
-                if ($event['image']) {
-                    self::set_featured_image($post_id, $event['image']);
-                }
-
-                $processed_count++;
-            } else {
-                $error_message = is_wp_error($post_id) ? $post_id->get_error_message() : 'Onbekende fout.';
-                error_log('[Scraper Error] Kon post niet aanmaken/updaten voor "' . $event['title'] . '": ' . $error_message);
             }
         }
-        error_log('[Scraper] Scrape voltooid. Totaal ' . $processed_count . ' evenementen verwerkt.');
-        return $processed_count;
+
+        // Categorie toewijzen
+        $category_id = term_exists($event_data['type'], UitInAlmelo_Events_Plugin::TAXONOMY);
+        if ($category_id === 0 || $category_id === null) {
+            $category_id = wp_insert_term($event_data['type'], UitInAlmelo_Events_Plugin::TAXONOMY);
+        }
+        if (!is_wp_error($category_id)) {
+            wp_set_post_terms($post_id, (int)$category_id['term_id'], UitInAlmelo_Events_Plugin::TAXONOMY);
+        }
+        
+        error_log('[Scraper Debug] Evenement "' . $event_data['title'] . '" succesvol opgeslagen/bijgewerkt.');
+        return true;
+    }
+
+    /**
+     * Verwerkt een afbeelding van een URL en slaat deze op als bijlage.
+     *
+     * @param string $image_url De URL van de afbeelding.
+     * @param string $title De titel van het evenement.
+     * @param int $parent_post_id De ID van de post waaraan de afbeelding gekoppeld moet worden.
+     * @return int|false De ID van de bijlage of false bij een fout.
+     */
+    private function handle_image($image_url, $title, $parent_post_id) {
+        require_once(ABSPATH . 'wp-admin/includes/media.php');
+        require_once(ABSPATH . 'wp-admin/includes/file.php');
+        require_once(ABSPATH . 'wp-admin/includes/image.php');
+
+        $upload_dir = wp_upload_dir();
+        $response = wp_remote_get($image_url, ['timeout' => 30]);
+        if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
+            error_log('[Scraper] Kon afbeelding niet ophalen: ' . $image_url . ' - ' . (is_wp_error($response) ? $response->get_error_message() : 'HTTP ' . wp_remote_retrieve_response_code($response)));
+            return false;
+        }
+
+        $image_data = wp_remote_retrieve_body($response);
+        if (empty($image_data) || strlen($image_data) < 1000) {
+            error_log('[Scraper] Lege of te kleine afbeelding data voor: ' . $image_url);
+            return false;
+        }
+
+        $filename = basename($image_url);
+        if (wp_mkdir_p($upload_dir['path'])) {
+            $file = $upload_dir['path'] . '/' . $filename;
+        } else {
+            $file = $upload_dir['basedir'] . '/' . $filename;
+        }
+
+        file_put_contents($file, $image_data);
+        
+        $wp_filetype = wp_check_filetype($filename, null);
+        
+        $attachment = [
+            'post_mime_type' => $wp_filetype['type'],
+            'post_title'     => sanitize_file_name($title),
+            'post_content'   => '',
+            'post_status'    => 'inherit',
+        ];
+        
+        $attach_id = wp_insert_attachment($attachment, $file, $parent_post_id);
+        
+        if (is_wp_error($attach_id)) {
+            error_log('[Scraper] Fout bij het aanmaken van de bijlage: ' . $attach_id->get_error_message());
+            return false;
+        }
+        
+        $attach_data = wp_generate_attachment_metadata($attach_id, $file);
+        wp_update_attachment_metadata($attach_id, $attach_data);
+        
+        return $attach_id;
     }
 
     private static function set_event_category($post_id, $category) {
@@ -226,39 +411,6 @@ class UitInAlmelo_Events_Scraper {
         if ($term_id) {
             wp_set_post_terms($post_id, [$term_id], 'event_category');
         }
-    }
-
-    private static function set_featured_image($post_id, $image_url) {
-        $upload_dir = wp_upload_dir();
-        $image_data = @file_get_contents($image_url);
-        if ($image_data === false) {
-            error_log('[Scraper Error] Kon afbeelding niet ophalen: ' . $image_url);
-            return;
-        }
-        $filename = basename($image_url);
-        if (wp_mkdir_p($upload_dir['path'])) {
-            $file = $upload_dir['path'] . '/' . $filename;
-        } else {
-            $file = $upload_dir['basedir'] . '/' . $filename;
-        }
-        file_put_contents($file, $image_data);
-
-        $wp_filetype = wp_check_filetype($filename, null);
-        $attachment = [
-            'post_mime_type' => $wp_filetype['type'],
-            'post_title' => sanitize_file_name($filename),
-            'post_content' => '',
-            'post_status' => 'inherit'
-        ];
-        $attach_id = wp_insert_attachment($attachment, $file, $post_id);
-        if (is_wp_error($attach_id)) {
-            error_log('[Scraper Error] Kon afbeelding niet toevoegen als attachment: ' . $attach_id->get_error_message());
-            return;
-        }
-        require_once(ABSPATH . 'wp-admin/includes/image.php');
-        $attach_data = wp_generate_attachment_metadata($attach_id, $file);
-        wp_update_attachment_metadata($attach_id, $attach_data);
-        set_post_thumbnail($post_id, $attach_id);
     }
 
     private static function parse_event_date($date_string) {
@@ -357,149 +509,39 @@ class UitInAlmelo_Events_Scraper {
             return trim(preg_replace('/\s+/', ' ', wp_strip_all_tags($am[1])));
         }
 
+        // New pattern for <p> with <br> separated address
+        if (preg_match('#<p[^>]*>(.*?)</p>#is', $html, $matches)) {
+            $address_html = $matches[1];
+            $address_text = wp_strip_all_tags($address_html, '<br>');
+            $address_text = str_replace('<br>', ', ', $address_text);
+            return trim(preg_replace('/\s+/', ' ', $address_text));
+        }
+
         return '';
     }
 
-    private static function scrape_event_detail($url) {
-        $html = self::fetch_url($url);
-        if (!$html) {
-            error_log('[Scraper Error] Geen HTML opgehaald voor detailpagina: ' . $url);
-            return [];
-        }
-
-        error_log('[Scraper Debug] Detailpagina HTML snippet (eerste 1000 tekens) voor ' . $url . ': ' . substr($html, 0, 1000));
-
-        // Use DOMDocument for robust parsing
-        $doc = new DOMDocument();
-        libxml_use_internal_errors(true);
-        $doc->loadHTML('<?xml encoding="UTF-8">' . $html);
-        $xpath = new DOMXPath($doc);
-
-        // Extract title
-        $title = '';
-        $title_nodes = $xpath->query('//h1');
-        if ($title_nodes->length > 0) {
-            $title = trim(strip_tags($title_nodes->item(0)->nodeValue));
-        }
-        if (empty($title)) {
-            error_log('[Scraper Warning] Geen titel gevonden voor ' . $url);
-        }
-
-        // Extract content
-        $content = '';
-        $lead = '';
-        $lead_nodes = $xpath->query('//div[contains(@class, "lead")]');
-        if ($lead_nodes->length > 0) {
-            $lead = trim(preg_replace('/\s+/', ' ', strip_tags($lead_nodes->item(0)->nodeValue, '<a><strong><br><em>')));
-        }
-        $markdown_nodes = $xpath->query('//div[contains(@class, "markdown")]');
-        if ($markdown_nodes->length > 0) {
-            $content = trim(preg_replace('/\s+/', ' ', strip_tags($markdown_nodes->item(0)->nodeValue, '<a><strong><br><em><h2>')));
-        }
-        if (!empty($lead)) {
-            $content = $lead . ' ' . $content;
-        }
-
-        // Clean content with proper regex delimiters and null checks
-        if (!empty($content)) {
-            $content = preg_replace('#<ul class="quickcontact struct">[\s\S]*?</ul>#i', '', $content);
-            $content = preg_replace('#<div class="extras">[\s\S]*?</div>#i', '', $content);
-            $content = preg_replace('#<picture>[\s\S]*?</picture>#i', '', $content);
-            $content = preg_replace('#<svg[^>]*>[\s\S]*?</svg>#i', '', $content);
-            $content = preg_replace('#<script[^>]*>[\s\S]*?</script>#i', '', $content);
-            $content = preg_replace('#<style[^>]*>[\s\S]*?</style>#i', '', $content);
-            $content = trim(preg_replace('#\s+#', ' ', $content));
-        } else {
-            error_log('[Scraper Warning] Geen content gevonden voor ' . $url);
-        }
-
-        // Extract date
-        $date_string = '';
-        $date_nodes = $xpath->query('//li[contains(@class, "date")]//time');
-        if ($date_nodes->length > 0) {
-            $date_string = trim($date_nodes->item(0)->nodeValue);
-            error_log('[Scraper Debug] Datum gevonden in <li class="date">:<time>: ' . $date_string);
-        } else {
-            $label_nodes = $xpath->query('//em[contains(@class, "label")]');
-            if ($label_nodes->length > 0) {
-                $date_string = trim($label_nodes->item(0)->nodeValue);
-                error_log('[Scraper Debug] Datum gevonden in <em class="label">: ' . $date_string);
-            } else {
-                $when_nodes = $xpath->query('//h3[contains(text(), "Wanneer") or contains(text(), "Datum")]/following-sibling::div');
-                if ($when_nodes->length > 0) {
-                    $date_text = trim(strip_tags($when_nodes->item(0)->nodeValue));
-                    $date_string = preg_replace('#(\d{1,2}:\d{2}(?:\s*[-–]\s*\d{1,2}:\d{2})?)#', '', $date_text);
-                    $date_string = trim(strstr($date_string, 'Prijs:', true) ?: $date_string);
-                    error_log('[Scraper Debug] Datum gevonden in <h3>Wanneer/Datum</h3>: ' . $date_string);
-                }
-            }
-        }
-
-        // Fallback: Extract date from content if not found in structured elements
-        if (empty($date_string) && !empty($content)) {
-            $dutch_months = 'januari|februari|maart|april|mei|juni|juli|augustus|september|oktober|november|december|jan|feb|mrt|apr|mei|jun|jul|aug|sep|okt|nov|dec';
-            if (preg_match("/\b(\d{1,2}\s+(?:$dutch_months)\s*(?:\d{4})?)\b/i", $content, $matches)) {
-                $date_string = $matches[1];
-                error_log('[Scraper Debug] Datum gevonden in content (fallback): ' . $date_string);
-            }
-        }
-
-        if (empty($date_string)) {
-            error_log('[Scraper Warning] Geen datum gevonden voor ' . $url);
-        }
-
-        // Extract time
-        $time = '';
-        $time_nodes = $xpath->query('//li[contains(@class, "starttime")]');
-        if ($time_nodes->length > 0) {
-            $time_text = trim(strip_tags($time_nodes->item(0)->nodeValue));
-            $time = str_replace('-', ' - ', $time_text);
-            error_log('[Scraper Debug] Tijd gevonden in <li class="starttime">: ' . $time);
-        } else if (!empty($content)) {
-            // Fallback: Extract time from content (e.g., "9.30-11.30 uur")
-            if (preg_match('/\b(\d{1,2}\.\d{2}\s*(?:-|–)\s*\d{1,2}\.\d{2}\s*(?:uur)?)\b/i', $content, $matches)) {
-                $time = $matches[1];
-                error_log('[Scraper Debug] Tijd gevonden in content (fallback): ' . $time);
-            }
-        }
-
-        // Extract location
-        $location = self::extract_location($html);
-
-        // Extract image
-        $image = '';
-        $picture_nodes = $xpath->query('//picture/source[@srcset]');
-        if ($picture_nodes->length > 0) {
-            $images = [];
-            foreach ($picture_nodes as $node) {
-                $srcset = $node->getAttribute('srcset');
-                $images[] = strtok($srcset, ' ');
-            }
-            foreach ($images as $img_url) {
-                if (strpos($img_url, 'C1000X') !== false || strpos($img_url, 'C800X800') !== false) {
-                    $image = $img_url;
-                    break;
-                }
-            }
-            $image = $image ?: $images[0];
-            error_log('[Scraper Debug] Afbeelding geselecteerd: ' . $image);
-        } else {
-            error_log('[Scraper Debug] Geen <picture/source[@srcset]> gevonden voor ' . $url);
-        }
-
-        $event_data = [
-            'title'    => html_entity_decode($title),
-            'link'     => esc_url_raw($url),
-            'date'     => $date_string,
-            'time'     => $time,
-            'location' => html_entity_decode($location),
-            'content'  => $content,
-            'image'    => esc_url_raw($image),
+    /**
+     * Verwijdert evenementen die in het verleden liggen.
+     */
+    public function delete_old_events() {
+        $args = [
+            'post_type'      => UitInAlmelo_Events_Plugin::CPT,
+            'posts_per_page' => -1,
+            'meta_query'     => [
+                [
+                    'key'     => 'event_end_date',
+                    'value'   => date('Y-m-d'),
+                    'compare' => '<',
+                    'type'    => 'DATE',
+                ],
+            ],
         ];
 
-        error_log('[Scraper Debug] Event data voor ' . $url . ': ' . print_r($event_data, true));
-
-        return $event_data;
+        $old_events = get_posts($args);
+        $count = count($old_events);
+        foreach ($old_events as $event) {
+            wp_delete_post($event->ID, true);
+        }
+        error_log('[Scraper] ' . $count . ' oude evenementen zijn permanent verwijderd.');
     }
 }
-?>
