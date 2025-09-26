@@ -152,10 +152,11 @@ class UitInAlmelo_Events_Plugin {
         $posts_to_delete = get_posts($args);
         $count = count($posts_to_delete);
         foreach ($posts_to_delete as $post_id) {
-            // Verwijder de bijbehorende afbeelding
-            $thumbnail_id = get_post_thumbnail_id($post_id);
-            if ($thumbnail_id) {
-                wp_delete_attachment($thumbnail_id, true);
+            // Get all attachments for the post
+            $attachments = get_attached_media('image', $post_id);
+            foreach ($attachments as $attachment) {
+                wp_delete_attachment($attachment->ID, true);
+                error_log('[Cleanup] Deleted attachment ' . $attachment->ID . ' for post ' . $post_id);
             }
             wp_delete_post($post_id, true);
         }
@@ -356,6 +357,11 @@ class UitInAlmelo_Events_Plugin {
             wp_die('U heeft geen toestemming om dit te doen.');
         }
 
+        // Check if plugin is active
+        if (!is_plugin_active('almelokaal-events-plugin/uitinalmelo-events.php')) {
+            wp_die('Plugin is gedeactiveerd. Scrapen is niet mogelijk.');
+        }
+
         check_admin_referer('uitinalmelo_scrape_events', 'uitinalmelo_scrape_nonce');
 
         // Oorspronkelijke, foutieve code: UitInAlmelo_Events_Scraper::scrape_events();
@@ -419,7 +425,9 @@ class UitInAlmelo_Events_Plugin {
 
     // TOEGEVOEGD: Sluit de output buffer en verwijder de inhoud
     public function end_output_buffer($result, $server) {
-        ob_end_clean();
+        if (ob_get_level() > 0) {
+            ob_end_clean();
+        }
         return $result;
     }
 }
@@ -435,31 +443,38 @@ function uitinalmelo_activation_hook() {
 
 register_deactivation_hook(__FILE__, 'uitinalmelo_deactivation_hook');
 function uitinalmelo_deactivation_hook() {
+    error_log('[Plugin Deactivation] Starting cleanup...');
     // Verwijder de geplande cronjobs
-    $timestamp = wp_next_scheduled(UitInAlmelo_Events_Plugin::CRON_HOOK);
+    $timestamp = wp_next_scheduled('uitinalmelo_hourly_scrape');
     if ($timestamp) {
-        wp_unschedule_event($timestamp, UitInAlmelo_Events_Plugin::CRON_HOOK);
+        wp_unschedule_event($timestamp, 'uitinalmelo_hourly_scrape');
+        error_log('[Plugin Deactivation] Unscheduled hourly cron');
     }
     $timestamp_daily = wp_next_scheduled('uitinalmelo_daily_cleanup');
     if ($timestamp_daily) {
         wp_unschedule_event($timestamp_daily, 'uitinalmelo_daily_cleanup');
+        error_log('[Plugin Deactivation] Unscheduled daily cron');
     }
 
     // Verwijder alle evenementen en hun afbeeldingen
     $args = [
-        'post_type' => UitInAlmelo_Events_Plugin::CPT,
+        'post_type' => 'uitinalmelo_event',
         'posts_per_page' => -1,
         'fields' => 'ids',
     ];
     $posts_to_delete = get_posts($args);
+    error_log('[Plugin Deactivation] Found ' . count($posts_to_delete) . ' events to delete');
     foreach ($posts_to_delete as $post_id) {
-        $thumbnail_id = get_post_thumbnail_id($post_id);
-        if ($thumbnail_id) {
-            wp_delete_attachment($thumbnail_id, true);
+        // Get all attachments for the post
+        $attachments = get_attached_media('image', $post_id);
+        foreach ($attachments as $attachment) {
+            wp_delete_attachment($attachment->ID, true);
+            error_log('[Plugin Deactivation] Deleted attachment ' . $attachment->ID . ' for post ' . $post_id);
         }
         wp_delete_post($post_id, true);
+        error_log('[Plugin Deactivation] Deleted post ' . $post_id);
     }
-
+    error_log('[Plugin Deactivation] Cleanup completed');
     flush_rewrite_rules();
 }
 

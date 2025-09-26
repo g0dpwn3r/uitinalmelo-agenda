@@ -1,5 +1,12 @@
 <?php
 // Meta box toevoegen
+add_action('init', function() {
+    if (wp_next_scheduled('uitinalmelo_hourly_scrape')) {
+        error_log('Cron still scheduled');
+    } else {
+        error_log('Cron unscheduled');
+    }
+});
 function event_location_meta_box() {
     add_meta_box(
         'event_location_box',
